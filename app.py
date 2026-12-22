@@ -2,6 +2,9 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
+import io
+import zipfile
+import calendar
 import plotly.graph_objects as go
 from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier, VotingClassifier
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, classification_report
@@ -29,21 +32,116 @@ div[data-testid="stMetric"] {background:rgba(128,128,128,.07);padding:10px;borde
 </style>
 """, unsafe_allow_html=True)
 
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_klines(symbol, interval, limit=1500):
-    url = f"{BASE_URL}/fapi/v1/klines"
-    r = requests.get(url, params={"symbol":symbol,"interval":interval,"limit":limit}, timeout=20)
-    r.raise_for_status()
-    raw = r.json()
-    if not isinstance(raw, list) or not raw:
-        raise ValueError("Binance returned no candle data.")
-    cols = ["open_time","open","high","low","close","volume","close_time",
-            "quote_volume","trades","taker_buy_base","taker_buy_quote","ignore"]
-    d = pd.DataFrame(raw, columns=cols)
+st.info("Data source: Binance USD-M Futures. If the Cloud host is blocked by Binance (HTTP 451), the app falls back to Binance's official public historical archive. Archive candles are delayed historical data, not live prices; verify the timestamp before considering any signal.")
+
+KLINE_COLUMNS = ["open_time","open","high","low","close","volume","close_time",
+                 "quote_volume","trades","taker_buy_base","taker_buy_quote","ignore"]
+
+@st.cache_data(ttl=6*60*60, show_spinner=False)
+def _download_archive_file(url):
+    """Download and parse one official Binance Vision zipped kline CSV."""
+    response = requests.get(url, timeout=30)
+    if response.status_code == 404:
+        return pd.DataFrame(columns=KLINE_COLUMNS)
+    response.raise_for_status()
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        csv_names = [name for name in archive.namelist() if name.lower().endswith('.csv')]
+        if not csv_names:
+            return pd.DataFrame(columns=KLINE_COLUMNS)
+        with archive.open(csv_names[0]) as csv_file:
+            frame = pd.read_csv(csv_file, header=None)
+    if frame.empty:
+        return pd.DataFrame(columns=KLINE_COLUMNS)
+    frame = frame.iloc[:, :len(KLINE_COLUMNS)]
+    frame.columns = KLINE_COLUMNS[:len(frame.columns)]
+    return frame
+
+def _previous_months(count):
+    now = datetime.now(timezone.utc)
+    year, month = now.year, now.month
+    result = []
+    for _ in range(count):
+        month -= 1
+        if month == 0:
+            month, year = 12, year - 1
+        result.append((year, month))
+    return result
+
+@st.cache_data(ttl=60*60, show_spinner=False)
+def _fetch_archive_klines(symbol, interval, limit=1500):
+    """Fallback to official Binance USD-M Futures public monthly/daily archives.
+    Monthly lookback is sized to supply enough candles for feature warm-up.
+    """
+    # 15m needs >=1500 base candles; higher timeframes need enough EMA/RSI warm-up.
+    months_back = {"15m": 1, "1h": 2, "4h": 6}.get(interval, 2)
+    frames = []
+    for year, month in _previous_months(months_back):
+        ym = f"{year}-{month:02d}"
+        url = (f"https://data.binance.vision/data/futures/um/monthly/klines/"
+               f"{symbol}/{interval}/{symbol}-{interval}-{ym}.zip")
+        try:
+            part = _download_archive_file(url)
+            if not part.empty:
+                frames.append(part)
+        except requests.RequestException:
+            continue
+        except (zipfile.BadZipFile, pd.errors.ParserError, ValueError):
+            continue
+
+    # Daily archive files are published after the UTC day has completed.
+    today = datetime.now(timezone.utc).date()
+    for days_ago in (1, 2):
+        day = today - pd.Timedelta(days=days_ago)
+        day_text = day.strftime("%Y-%m-%d")
+        url = (f"https://data.binance.vision/data/futures/um/daily/klines/"
+               f"{symbol}/{interval}/{symbol}-{interval}-{day_text}.zip")
+        try:
+            part = _download_archive_file(url)
+            if not part.empty:
+                frames.append(part)
+        except requests.RequestException:
+            continue
+        except (zipfile.BadZipFile, pd.errors.ParserError, ValueError):
+            continue
+
+    if not frames:
+        raise RuntimeError("Binance Futures API is restricted from this Cloud region (HTTP 451), and Binance Public Data Archive could not be reached. Check the Streamlit logs or retry later.")
+    d = pd.concat(frames, ignore_index=True)
+    d = d.drop_duplicates(subset=["open_time"]).sort_values("open_time")
+    for c in ["open_time", "close_time"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
     for c in ["open","high","low","close","volume","quote_volume","taker_buy_base","taker_buy_quote"]:
         d[c] = pd.to_numeric(d[c], errors="coerce")
     d["open_time"] = pd.to_datetime(d["open_time"], unit="ms", utc=True)
     d["close_time"] = pd.to_datetime(d["close_time"], unit="ms", utc=True)
+    d = d[d.close_time < pd.Timestamp.now(tz="UTC")].copy()
+    if d.empty:
+        raise RuntimeError("Binance archive returned no completed candles for this symbol/timeframe.")
+    d["data_source"] = "Binance Public Data Archive (historical; not live)"
+    return d.tail(limit).reset_index(drop=True)
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_klines(symbol, interval, limit=1500):
+    url = f"{BASE_URL}/fapi/v1/klines"
+    try:
+        r = requests.get(url, params={"symbol":symbol,"interval":interval,"limit":limit}, timeout=20)
+        r.raise_for_status()
+        raw = r.json()
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("Binance returned no candle data.")
+        d = pd.DataFrame(raw, columns=KLINE_COLUMNS)
+        d["data_source"] = "Binance USD-M Futures REST API"
+    except requests.RequestException as api_error:
+        # Do not hide API restrictions: use Binance's official public archive as fallback.
+        try:
+            d = _fetch_archive_klines(symbol, interval, limit)
+        except Exception as archive_error:
+            raise RuntimeError(f"Futures REST API failed ({api_error}); archive fallback failed ({archive_error}).") from archive_error
+    for c in ["open","high","low","close","volume","quote_volume","taker_buy_base","taker_buy_quote"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    if not pd.api.types.is_datetime64_any_dtype(d["open_time"]):
+        d["open_time"] = pd.to_datetime(d["open_time"], unit="ms", utc=True)
+        d["close_time"] = pd.to_datetime(d["close_time"], unit="ms", utc=True)
     d = d[d.close_time < pd.Timestamp.now(tz="UTC")].copy()
     return d.reset_index(drop=True)
 

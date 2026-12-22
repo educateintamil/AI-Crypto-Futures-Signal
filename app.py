@@ -32,7 +32,7 @@ div[data-testid="stMetric"] {background:rgba(128,128,128,.07);padding:10px;borde
 </style>
 """, unsafe_allow_html=True)
 
-st.info("Data source: Binance USD-M Futures. If the Cloud host is blocked by Binance (HTTP 451), the app falls back to Binance's official public historical archive. Archive candles are delayed historical data, not live prices; verify the timestamp before considering any signal.")
+st.info("Data source: Binance USD-M Futures. If the cloud host cannot access Binance USD-M Futures REST API, the app may use Binance's official public historical archive for research display only. Archive candles are not live prices. The app blocks directional signals unless all 15m/1h/4h candles are fresh REST API data.")
 
 KLINE_COLUMNS = ["open_time","open","high","low","close","volume","close_time",
                  "quote_volume","trades","taker_buy_base","taker_buy_quote","ignore"]
@@ -323,35 +323,44 @@ def make_chart(df,title):
 st.title("📊 Hybrid AI Crypto Futures Signals")
 st.caption("Binance USDⓈ-M · BTC / ETH / SOL · 15m / 1h / 4h · Signal-only research dashboard")
 
-@st.cache_data(ttl=10, show_spinner=False)
-def fetch_live_ticker(symbol):
-    """Test live USD-M Futures ticker access from this Streamlit Cloud server."""
-    response = requests.get(f"{BASE_URL}/fapi/v1/ticker/price",
-                            params={"symbol": symbol}, timeout=8)
-    response.raise_for_status()
-    payload = response.json()
-    if not isinstance(payload, dict) or "price" not in payload:
-        raise ValueError("Unexpected Binance ticker response")
-    return float(payload["price"]), pd.Timestamp.now(tz="UTC")
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_live_tickers():
+    """Fetch all USD-M ticker prices in one request; cache errors to avoid hammering Binance."""
+    checked_at = pd.Timestamp.now(tz="UTC")
+    try:
+        response = requests.get(f"{BASE_URL}/fapi/v1/ticker/price", timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise ValueError("Unexpected Binance all-symbol ticker response")
+        wanted = set(SYMBOLS.values())
+        prices = {item.get("symbol"): float(item["price"])
+                  for item in payload
+                  if isinstance(item, dict) and item.get("symbol") in wanted and "price" in item}
+        return {"prices": prices, "checked_at": checked_at, "error": None}
+    except Exception as exc:
+        return {"prices": {}, "checked_at": checked_at, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
 st.subheader("🔴 Binance Live Price Connection Test")
+ticker_result = fetch_live_tickers()
 live_cols = st.columns(3)
 live_ok = 0
 for col, (coin_name, coin_symbol) in zip(live_cols, SYMBOLS.items()):
-    try:
-        live_price, checked_at = fetch_live_ticker(coin_symbol)
+    live_price = ticker_result["prices"].get(coin_symbol)
+    if live_price is not None:
         live_ok += 1
-        col.metric(coin_symbol, f"${live_price:,.4f}", help="Live ticker response received by the Streamlit Cloud server.")
-        col.caption(f"LIVE API · checked {checked_at.strftime('%H:%M:%S UTC')}")
-    except Exception as live_error:
+        col.metric(coin_symbol, f"${live_price:,.4f}", help="Live ticker response received by the Render server.")
+        col.caption(f"LIVE API · checked {ticker_result['checked_at'].strftime('%H:%M:%S UTC')}")
+    else:
         col.metric(coin_symbol, "Unavailable")
-        col.caption(f"Cloud API access failed: {str(live_error)[:120]}")
+        detail = ticker_result["error"] or "Symbol was not present in Binance response."
+        col.caption(f"Live API unavailable: {detail[:120]}")
 if live_ok == len(SYMBOLS):
-    st.success("Streamlit Cloud can reach Binance USD-M live ticker endpoints. Closed-candle model signals still use completed candles only.")
+    st.success("All three live tickers were received in one Binance USD-M request. Closed-candle model signals are checked separately below.")
 elif live_ok:
-    st.warning(f"Live ticker reachable for {live_ok}/{len(SYMBOLS)} markets. Check individual errors above.")
+    st.warning(f"Live ticker reachable for {live_ok}/{len(SYMBOLS)} markets. The app used one bulk ticker request; it will not repeatedly retry failed symbols.")
 else:
-    st.error("Streamlit Cloud cannot currently retrieve Binance live ticker data. Browser access does not prove Cloud-server access. Historical archive fallback remains historical data only.")
+    st.error("No live ticker prices were received. Historical archive candles, if available, are not live prices and cannot authorize a fresh signal.")
 with st.sidebar:
     st.header("Markets")
     chosen=st.multiselect("Select coins",list(SYMBOLS.keys()),default=list(SYMBOLS.keys()))
@@ -402,7 +411,25 @@ for name in chosen:
         elif all(s<0 for s in signs): tech="SHORT"
         else: tech="WAIT"
         ml=CLASS_NAMES[pred]
-        if ml==tech and ml in ("LONG","SHORT") and model_prob>=0.65:
+        # A signal is permitted only when every timeframe came from the live REST API
+        # and its last completed candle is recent. Archive candles remain research-only.
+        quality_issues=[]
+        max_age = {"15m": pd.Timedelta(minutes=30),
+                   "1h": pd.Timedelta(hours=2),
+                   "4h": pd.Timedelta(hours=8)}
+        now_utc = pd.Timestamp.now(tz="UTC")
+        for check_tf in TIMEFRAMES:
+            check_frame = raw[check_tf]
+            check_last = check_frame.iloc[-1]
+            source_name = str(check_last.get("data_source", "Unknown source"))
+            candle_age = now_utc - check_last.close_time
+            if "Binance USD-M Futures REST API" not in source_name:
+                quality_issues.append(f"{check_tf}: historical archive data, not live API data")
+            if candle_age < pd.Timedelta(seconds=0) or candle_age > max_age[check_tf]:
+                quality_issues.append(f"{check_tf}: last closed candle is stale ({candle_age})")
+        if quality_issues:
+            signal="WAIT – STALE DATA"
+        elif ml==tech and ml in ("LONG","SHORT") and model_prob>=0.65:
             signal=ml
         else:
             signal="WAIT"
@@ -421,8 +448,12 @@ for name in chosen:
         c2.metric("Final signal",signal)
         c3.metric("ML top-class probability",f"{model_prob:.1%}")
         c4.metric("Technical direction",tech)
-        st.caption(f"ML classification: {ml} · Model probability is not calibrated unless separately validated. Candle close: {tf_rows['15m'].close_time.strftime('%Y-%m-%d %H:%M UTC')}")
-        if signal=="WAIT":
+        st.caption(f"ML classification: {ml} · Model probability is not calibrated unless separately validated. 15m candle close: {tf_rows['15m'].close_time.strftime('%Y-%m-%d %H:%M UTC')}")
+        if quality_issues:
+            st.error("WAIT – STALE DATA. No directional signal is allowed until all 15m/1h/4h candles are fresh Binance REST API data.")
+            for issue in quality_issues:
+                st.write(f"• {issue}")
+        elif signal=="WAIT":
             st.warning("WAIT — technical and machine-learning conditions do not both confirm the same direction with the required threshold.")
         else:
             a,b,c,d=st.columns(4)
